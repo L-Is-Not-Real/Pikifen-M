@@ -1,0 +1,60 @@
+name: Allegro para Android (marco 1)
+on:
+  workflow_dispatch:
+
+env:
+  ABI: arm64-v8a
+  API: "24"
+  ALLEGRO_TAG: "5.2.11.3"
+
+jobs:
+  allegro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Aceitar licencas do SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Compilar dependencias e Allegro
+        run: |
+          set -euxo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          PREFIX="$GITHUB_WORKSPACE/deps"
+          COMMON="-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
+            -DCMAKE_PREFIX_PATH=$PREFIX -DCMAKE_FIND_ROOT_PATH=$PREFIX \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+          cd "$RUNNER_TEMP"
+
+          git clone --depth 1 --branch VER-2-13-2 https://github.com/freetype/freetype.git
+          cmake -S freetype -B ft-build $COMMON -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
+          cmake --build ft-build -j"$(nproc)"
+          cmake --install ft-build
+
+          git clone --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git
+          cmake -S ogg -B ogg-build $COMMON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+          cmake --build ogg-build -j"$(nproc)"
+          cmake --install ogg-build
+
+          git clone --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git
+          cmake -S vorbis -B vorbis-build $COMMON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+          cmake --build vorbis-build -j"$(nproc)"
+          cmake --install vorbis-build
+
+          git clone --depth 1 --branch "$ALLEGRO_TAG" https://github.com/liballeg/allegro5.git
+          cmake -S allegro5 -B al-build $COMMON \
+            -DWANT_EXAMPLES=OFF -DWANT_DEMOS=OFF -DWANT_TESTS=OFF -DWANT_DOCS=OFF
+          cmake --build al-build -j"$(nproc)"
+          cmake --install al-build
+
+      - name: Salvar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: allegro-android-arm64
+          path: |
+            deps
+            ${{ runner.temp }}/al-build/lib
