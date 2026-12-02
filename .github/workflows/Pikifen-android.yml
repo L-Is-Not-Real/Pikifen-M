@@ -60,76 +60,7 @@ jobs:
 
       - name: Adaptar shaders para OpenGL ES
         run: |
-          python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path("source/source/core/shaders_source.cpp")
-          s = p.read_text()
-
-          def rep(old, new):
-              global s
-              print(s.count(old), "x", repr(old))
-              s = s.replace(old, new)
-
-          def rex(pat, new):
-              global s
-              s, n = re.subn(pat, new, s, flags=re.M)
-              print(n, "x", pat)
-
-          rep("#version 130", "#version 100")
-          rep("precision mediump float;",
-              "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif")
-          rex(r"^[ \t]*in (vec[234]) (al_\w+);", r"attribute \1 \2;")
-          rex(r"^[ \t]*(?:in|out) (vec[234]) (varying_\w+);", r"varying \1 \2;")
-          rep("out vec4 frag_color;", "")
-          rep("frag_color =", "gl_FragColor =")
-          rex(r"\btexture\(", "texture2D(")
-          rep("1 - colorizer_weight", "1.0 - colorizer_weight")
-          rep("float x = 0;", "float x = 0.0;")
-          rep("shine_scale += 1;", "shine_scale += 1.0;")
-          rep("shine_scale /= 2;", "shine_scale /= 2.0;")
-          rep("(1 / (shine_max_threshold", "(1.0 / (shine_max_threshold")
-          rep("(1 / max(0.1", "(1.0 / max(0.1")
-          rep("raw_noise_value * 2), 0)", "raw_noise_value * 2.0), 0.0)")
-
-          m = re.search(r'(const char\* COLORIZER_FRAG_SHADER = R"\()(.*?)(\)";)', s, re.S)
-          print("colorizer encontrado:", bool(m))
-          if m:
-              body = m.group(2).replace(
-                  "#version 100",
-                  "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif",
-                  1)
-              s = s[:m.start(2)] + body + s[m.end(2):]
-
-          m = re.search(r'(const char\* ONION_FRAG_SHADER = R"\()(.*?)(\)";)', s, re.S)
-          print("onion encontrado:", bool(m))
-          simple_onion = '''
-          #version 100
-          #ifdef GL_FRAGMENT_PRECISION_HIGH
-          precision highp float;
-          #else
-          precision mediump float;
-          #endif
-          varying vec2 varying_texcoord;
-          varying vec4 varying_color;
-          uniform float area_time;
-          uniform vec2 distortion_amount;
-          uniform float alpha;
-          uniform sampler2D colormap;
-          uniform float brightness;
-          void main() {
-            vec4 final_pixel = texture2D(colormap, vec2(0.5, 0.0));
-            final_pixel.a = alpha;
-            final_pixel.r *= brightness;
-            final_pixel.g *= brightness;
-            final_pixel.b *= brightness;
-            gl_FragColor = final_pixel;
-          }
-          '''
-          if m:
-              s = s[:m.start(2)] + simple_onion + s[m.end(2):]
-
-          p.write_text(s)
-          PY
+          python3 android-extra/adapt_shaders.py
 
       - name: Compilar Pikifen (libnative-lib.so)
         run: |
@@ -148,91 +79,7 @@ jobs:
           }
           #endif
           EOF
-          cat > native/android_init.cpp <<'EOF'
-          #include <unistd.h>
-          #include <cstdio>
-          #include <cstdlib>
-          #include <cstring>
-          #include <cstdint>
-          #include <signal.h>
-          #include <unwind.h>
-          #include <dlfcn.h>
-          #include <cxxabi.h>
-          #include <android/log.h>
-
-          struct BtState { void** cur; void** end; };
-
-          static _Unwind_Reason_Code bt_cb(struct _Unwind_Context* ctx, void* arg) {
-            BtState* st = (BtState*) arg;
-            uintptr_t pc = _Unwind_GetIP(ctx);
-            if(pc) {
-              if(st->cur == st->end) return _URC_END_OF_STACK;
-              *st->cur++ = (void*) pc;
-            }
-            return _URC_NO_REASON;
-          }
-
-          static void crash_handler(int sig, siginfo_t* info, void*) {
-            void* frames[48];
-            BtState st = { frames, frames + 48 };
-            _Unwind_Backtrace(bt_cb, &st);
-            int n = (int) (st.cur - frames);
-            FILE* f = fopen("pikifen_crash.txt", "w");
-            char line[600];
-            snprintf(line, sizeof(line), "Signal %d, fault address %p", sig, info ? info->si_addr : nullptr);
-            __android_log_print(ANDROID_LOG_FATAL, "PikifenCrash", "%s", line);
-            if(f) fprintf(f, "%s\n", line);
-            for(int i = 0; i < n; i++) {
-              Dl_info d;
-              const char* lib = "?";
-              const char* name = "?";
-              char* dem = nullptr;
-              long off = 0;
-              if(dladdr(frames[i], &d)) {
-                if(d.dli_fname) {
-                  const char* sl = strrchr(d.dli_fname, '/');
-                  lib = sl ? sl + 1 : d.dli_fname;
-                }
-                if(d.dli_sname) {
-                  int status = 0;
-                  dem = abi::__cxa_demangle(d.dli_sname, nullptr, nullptr, &status);
-                  name = dem ? dem : d.dli_sname;
-                  off = (long) ((char*) frames[i] - (char*) d.dli_saddr);
-                } else {
-                  off = (long) ((char*) frames[i] - (char*) d.dli_fbase);
-                }
-              }
-              snprintf(line, sizeof(line), "#%d %s %s +%ld", i, lib, name, off);
-              __android_log_print(ANDROID_LOG_FATAL, "PikifenCrash", "%s", line);
-              if(f) fprintf(f, "%s\n", line);
-            }
-            if(f) fclose(f);
-            signal(sig, SIG_DFL);
-            raise(sig);
-          }
-
-          __attribute__((constructor)) static void pikifen_android_init() {
-            chdir("/data/data/com.pikifen.android/files");
-            freopen("pikifen_stdout.txt", "w", stdout);
-            dup2(fileno(stdout), fileno(stderr));
-            setvbuf(stdout, nullptr, _IOLBF, 0);
-            setvbuf(stderr, nullptr, _IONBF, 0);
-
-            static char altstack[65536];
-            stack_t ss;
-            ss.ss_sp = altstack;
-            ss.ss_size = sizeof(altstack);
-            ss.ss_flags = 0;
-            sigaltstack(&ss, nullptr);
-            struct sigaction sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sa_sigaction = crash_handler;
-            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-            sigemptyset(&sa.sa_mask);
-            int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
-            for(int s : sigs) sigaction(s, &sa, nullptr);
-          }
-          EOF
+          cp android-extra/android_init.cpp native/android_init.cpp
           cat > native/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
           project(pikifen_native CXX)
@@ -337,134 +184,27 @@ jobs:
           </manifest>
           EOF
 
-          cat > $A/app/src/main/java/com/pikifen/android/MainActivity.java <<'EOF'
-          package com.pikifen.android;
+          cp android-extra/MainActivity.java $A/app/src/main/java/com/pikifen/android/MainActivity.java
 
-          import android.content.ClipData;
-          import android.content.ClipboardManager;
-          import android.content.Context;
-          import android.content.res.AssetManager;
-          import android.os.Bundle;
-          import android.system.Os;
-          import java.io.BufferedReader;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileNotFoundException;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.io.InputStream;
-          import java.io.InputStreamReader;
-          import java.io.OutputStream;
-          import java.util.ArrayDeque;
-          import org.liballeg.android.AllegroActivity;
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
 
-          public class MainActivity extends AllegroActivity {
-            static {
-              String[] libs = {"allegro", "allegro_primitives", "allegro_image",
-                "allegro_font", "allegro_ttf", "allegro_audio", "allegro_acodec",
-                "allegro_color", "allegro_dialog"};
-              for (String l : libs) {
-                try { System.loadLibrary(l); } catch (UnsatisfiedLinkError e) { }
-              }
-            }
+      - name: Gerar APK (Gradle)
+        run: |
+          set -euxo pipefail
+          cd android-app
+          gradle assembleDebug --no-daemon --stacktrace
 
-            public MainActivity() { super("libnative-lib.so"); }
+      - name: Localizar APK
+        run: |
+          find android-app -name "*.apk" -exec ls -l {} \;
 
-            @Override
-            public void onCreate(Bundle b) {
-              copyLogToClipboard();
-              try { Os.setenv("ALLEGRO_TRACE_LEVEL", "warn", true); } catch (Exception e) { }
-              try { prepareData(); } catch (Exception e) { e.printStackTrace(); }
-              super.onCreate(b);
-            }
-
-            private String readTail(File f, int max) {
-              try {
-                if (!f.exists() || !f.isFile()) return "";
-                byte[] data = new byte[(int) f.length()];
-                FileInputStream in = new FileInputStream(f);
-                int off = 0;
-                while (off < data.length) {
-                  int n = in.read(data, off, data.length - off);
-                  if (n < 0) break;
-                  off += n;
-                }
-                in.close();
-                String s = new String(data, 0, off);
-                if (s.length() > max) s = s.substring(s.length() - max);
-                return "=== " + f.getName() + " ===\n" + s + "\n";
-              } catch (Exception e) { return ""; }
-            }
-
-            private String exitInfo() {
-              try {
-                if (android.os.Build.VERSION.SDK_INT < 30) return "";
-                android.app.ActivityManager am =
-                  (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-                java.util.List<android.app.ApplicationExitInfo> l =
-                  am.getHistoricalProcessExitReasons(getPackageName(), 0, 4);
-                StringBuilder sb = new StringBuilder("=== motivos das ultimas saidas do app ===\n");
-                for (android.app.ApplicationExitInfo e : l) {
-                  sb.append("motivo=").append(e.getReason())
-                    .append(" status=").append(e.getStatus())
-                    .append(" ram_kb=").append(e.getRss())
-                    .append(" hora=").append(e.getTimestamp())
-                    .append(" desc=").append(e.getDescription()).append("\n");
-                }
-                return sb.toString();
-              } catch (Throwable t) { return ""; }
-            }
-
-            private void copyLogToClipboard() {
-              try {
-                StringBuilder sb = new StringBuilder();
-                sb.append(exitInfo());
-                File base = getFilesDir();
-                String[] names = {"pikifen_crash.txt", "pikifen_stdout.txt"};
-                for (String n : names) sb.append(readTail(new File(base, n), 4000));
-                sb.append(readTail(new File(base, "error_log.txt"), 3000));
-                sb.append(readTail(new File(new File(base, "user_data"), "error_log.txt"), 3000));
-                sb.append("=== logcat (avisos e erros) ===\n");
-                Process p = Runtime.getRuntime().exec(
-                  new String[]{"logcat", "-d", "-t", "3000", "*:W"});
-                BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-                ArrayDeque<String> last = new ArrayDeque<>();
-                String line;
-                while ((line = r.readLine()) != null) {
-                  if (line.contains("libMEOW") || line.contains("QT ")) continue;
-                  last.add(line);
-                  if (last.size() > 80) last.removeFirst();
-                }
-                for (String s : last) sb.append(s).append('\n');
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()));
-              } catch (Exception e) { }
-            }
-
-            private void prepareData() throws Exception {
-              File base = getFilesDir();
-              new File(base, "user_data").mkdirs();
-              long t = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
-              File marker = new File(base, ".copied_" + t);
-              if (marker.exists()) return;
-              copyAsset("game_data", new File(base, "game_data"));
-              marker.createNewFile();
-            }
-
-            private void copyAsset(String path, File dest) throws IOException {
-              AssetManager am = getAssets();
-              String[] list = am.list(path);
-              if (list != null && list.length > 0) {
-                dest.mkdirs();
-                for (String s : list) copyAsset(path + "/" + s, new File(dest, s));
-                return;
-              }
-              try {
-                dest.getParentFile().mkdirs();
-                InputStream in = am.open(path);
-                OutputStream out = new FileOutputStream(dest);
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                out.close();
-     
+      - name: Enviar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pikifen-apk
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+          
