@@ -12,6 +12,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Aceitar licencas do SDK
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
@@ -47,7 +52,7 @@ jobs:
 
           git clone --depth 1 --branch "$ALLEGRO_TAG" https://github.com/liballeg/allegro5.git
           cmake -S allegro5 -B al-build $COMMON \
-            -DWANT_EXAMPLES=OFF -DWANT_DEMOS=OFF -DWANT_TESTS=OFF -DWANT_DOCS=OFF
+            -DWANT_EXAMPLES=OFF -DWANT_DEMO=OFF -DWANT_TESTS=OFF -DWANT_DOCS=OFF
           cmake --build al-build -j"$(nproc)"
           cmake --install al-build
 
