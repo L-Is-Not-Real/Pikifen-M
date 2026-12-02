@@ -395,9 +395,29 @@ jobs:
               } catch (Exception e) { return ""; }
             }
 
+            private String exitInfo() {
+              try {
+                if (android.os.Build.VERSION.SDK_INT < 30) return "";
+                android.app.ActivityManager am =
+                  (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                java.util.List<android.app.ApplicationExitInfo> l =
+                  am.getHistoricalProcessExitReasons(getPackageName(), 0, 4);
+                StringBuilder sb = new StringBuilder("=== motivos das ultimas saidas do app ===\n");
+                for (android.app.ApplicationExitInfo e : l) {
+                  sb.append("motivo=").append(e.getReason())
+                    .append(" status=").append(e.getStatus())
+                    .append(" ram_kb=").append(e.getRss())
+                    .append(" hora=").append(e.getTimestamp())
+                    .append(" desc=").append(e.getDescription()).append("\n");
+                }
+                return sb.toString();
+              } catch (Throwable t) { return ""; }
+            }
+
             private void copyLogToClipboard() {
               try {
                 StringBuilder sb = new StringBuilder();
+                sb.append(exitInfo());
                 File base = getFilesDir();
                 String[] names = {"pikifen_crash.txt", "pikifen_stdout.txt"};
                 for (String n : names) sb.append(readTail(new File(base, n), 4000));
@@ -447,22 +467,4 @@ jobs:
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 out.close();
                 in.close();
-              } catch (FileNotFoundException e) {
-                dest.mkdirs();
-              }
-            }
-          }
-          EOF
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Gerar APK
-        run: gradle -p android-app assembleDebug --no-daemon
-
-      - name: Salvar APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: pikifen-apk
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+              } catch (FileNotFoundExc
