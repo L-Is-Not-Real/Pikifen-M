@@ -290,6 +290,7 @@ jobs:
           EOF
 
           echo "org.gradle.jvmargs=-Xmx2g" > $A/gradle.properties
+          echo "sdk.dir=$ANDROID_HOME" > $A/local.properties
 
           cat > $A/app/build.gradle <<'EOF'
           plugins { id 'com.android.application' }
@@ -466,5 +467,4 @@ jobs:
                 int n;
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 out.close();
-                in.close();
-              } catch (FileNotFoundExc
+     
