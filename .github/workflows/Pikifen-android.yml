@@ -58,6 +58,42 @@ jobs:
           cmake --build al-build -j"$(nproc)"
           cmake --install al-build
 
+      - name: Adaptar shaders para OpenGL ES
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("source/source/core/shaders_source.cpp")
+          s = p.read_text()
+
+          def rep(old, new):
+              global s
+              print(s.count(old), "x", repr(old))
+              s = s.replace(old, new)
+
+          def rex(pat, new):
+              global s
+              s, n = re.subn(pat, new, s, flags=re.M)
+              print(n, "x", pat)
+
+          rep("#version 130", "#version 100")
+          rep("precision mediump float;",
+              "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif")
+          rex(r"^[ \t]*in (vec[234]) (al_\w+);", r"attribute \1 \2;")
+          rex(r"^[ \t]*(?:in|out) (vec[234]) (varying_\w+);", r"varying \1 \2;")
+          rep("out vec4 frag_color;", "")
+          rep("frag_color =", "gl_FragColor =")
+          rex(r"\btexture\(", "texture2D(")
+          rep("1 - colorizer_weight", "1.0 - colorizer_weight")
+          rep("float x = 0;", "float x = 0.0;")
+          rep("shine_scale += 1;", "shine_scale += 1.0;")
+          rep("shine_scale /= 2;", "shine_scale /= 2.0;")
+          rep("(1 / (shine_max_threshold", "(1.0 / (shine_max_threshold")
+          rep("(1 / max(0.1", "(1.0 / max(0.1")
+          rep("raw_noise_value * 2), 0)", "raw_noise_value * 2.0), 0.0)")
+
+          p.write_text(s)
+          PY
+
       - name: Compilar Pikifen (libnative-lib.so)
         run: |
           set -euxo pipefail
