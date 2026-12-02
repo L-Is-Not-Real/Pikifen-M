@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.os.Bundle;
 import android.system.Os;
+import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -15,16 +16,32 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.ArrayDeque;
 import org.liballeg.android.AllegroActivity;
 
 public class MainActivity extends AllegroActivity {
+  private static final String TAG = "pikifen";
+
+  // Falhas ao carregar libs (antes eram engolidas em silencio).
+  private static final StringBuilder libErrors = new StringBuilder();
+
+  // Erro (se houver) na copia de game_data.
+  private String prepError = "";
+
   static {
     String[] libs = {"allegro", "allegro_primitives", "allegro_image",
       "allegro_font", "allegro_ttf", "allegro_audio", "allegro_acodec",
       "allegro_color", "allegro_dialog"};
     for (String l : libs) {
-      try { System.loadLibrary(l); } catch (UnsatisfiedLinkError e) { }
+      try {
+        System.loadLibrary(l);
+      } catch (UnsatisfiedLinkError e) {
+        Log.e(TAG, "falhou lib " + l + ": " + e);
+        libErrors.append("falhou lib ").append(l).append(": ")
+          .append(e).append("\n");
+      }
     }
   }
 
@@ -32,9 +49,18 @@ public class MainActivity extends AllegroActivity {
 
   @Override
   public void onCreate(Bundle b) {
-    copyLogToClipboard();
     try { Os.setenv("ALLEGRO_TRACE_LEVEL", "warn", true); } catch (Exception e) { }
-    try { prepareData(); } catch (Exception e) { e.printStackTrace(); }
+    // Primeiro copia os dados, depois monta o relatorio (assim ele mostra o
+    // estado real de game_data).
+    try {
+      prepareData();
+    } catch (Throwable e) {
+      StringWriter sw = new StringWriter();
+      e.printStackTrace(new PrintWriter(sw));
+      prepError = sw.toString();
+      Log.e(TAG, "erro em prepareData: " + prepError);
+    }
+    copyLogToClipboard();
     super.onCreate(b);
   }
 
@@ -75,25 +101,64 @@ public class MainActivity extends AllegroActivity {
     } catch (Throwable t) { return ""; }
   }
 
+  // Relatorio do que existe em game_data apos a copia.
+  private String dataInfo() {
+    File gd = new File(getFilesDir(), "game_data");
+    StringBuilder sb = new StringBuilder("=== game_data ===\n");
+    sb.append("caminho=").append(gd.getAbsolutePath()).append("\n");
+    sb.append("existe=").append(gd.exists()).append("\n");
+    File[] top = gd.listFiles();
+    if (top != null) {
+      for (File f : top) {
+        sb.append(f.getName()).append(" arquivos=").append(count(f)).append("\n");
+        File[] sub = f.listFiles();
+        if (sub != null) {
+          for (File s : sub) {
+            sb.append("  ").append(s.getName()).append(" arquivos=")
+              .append(count(s)).append("\n");
+          }
+        }
+      }
+    }
+    return sb.toString();
+  }
+
+  private int count(File f) {
+    if (f.isFile()) return 1;
+    File[] c = f.listFiles();
+    int n = 0;
+    if (c != null) for (File x : c) n += count(x);
+    return n;
+  }
+
   private void copyLogToClipboard() {
     try {
       StringBuilder sb = new StringBuilder();
       sb.append(exitInfo());
+      if (libErrors.length() > 0) {
+        sb.append("=== erros ao carregar libs ===\n").append(libErrors);
+      }
+      if (prepError.length() > 0) {
+        sb.append("=== erro ao copiar game_data ===\n").append(prepError).append("\n");
+      }
+      sb.append(dataInfo());
       File base = getFilesDir();
       String[] names = {"pikifen_crash.txt", "pikifen_stdout.txt"};
       for (String n : names) sb.append(readTail(new File(base, n), 4000));
       sb.append(readTail(new File(base, "error_log.txt"), 3000));
       sb.append(readTail(new File(new File(base, "user_data"), "error_log.txt"), 3000));
-      sb.append("=== logcat (avisos e erros) ===\n");
-      Process p = Runtime.getRuntime().exec(
-        new String[]{"logcat", "-d", "-t", "3000", "*:W"});
+      sb.append("=== logcat (allegro, pikifen, libc, DEBUG, erros) ===\n");
+      Process p = Runtime.getRuntime().exec(new String[]{
+        "logcat", "-d", "-t", "3000", "-s",
+        "allegro:V", "pikifen:V", "libc:V", "DEBUG:V",
+        "AndroidRuntime:E", "*:F"});
       BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
       ArrayDeque<String> last = new ArrayDeque<>();
       String line;
       while ((line = r.readLine()) != null) {
         if (line.contains("libMEOW") || line.contains("QT ")) continue;
         last.add(line);
-        if (last.size() > 80) last.removeFirst();
+        if (last.size() > 120) last.removeFirst();
       }
       for (String s : last) sb.append(s).append('\n');
       ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -132,4 +197,4 @@ public class MainActivity extends AllegroActivity {
       dest.mkdirs();
     }
   }
-      }
+}
