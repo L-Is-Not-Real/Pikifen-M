@@ -1,0 +1,188 @@
+name: Pikifen Android APK
+on:
+  workflow_dispatch:
+
+env:
+  ABI: arm64-v8a
+  API: "24"
+  ALLEGRO_TAG: "5.2.11.3"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Aceitar licencas do SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Compilar dependencias e Allegro
+        run: |
+          set -euxo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          PREFIX="$GITHUB_WORKSPACE/deps"
+          COMMON="-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
+            -DCMAKE_PREFIX_PATH=$PREFIX -DCMAKE_FIND_ROOT_PATH=$PREFIX \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+          cd "$RUNNER_TEMP"
+
+          git clone --depth 1 --branch VER-2-13-2 https://github.com/freetype/freetype.git
+          cmake -S freetype -B ft-build $COMMON -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
+          cmake --build ft-build -j"$(nproc)"
+          cmake --install ft-build
+
+          git clone --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git
+          cmake -S ogg -B ogg-build $COMMON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+          cmake --build ogg-build -j"$(nproc)"
+          cmake --install ogg-build
+
+          git clone --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git
+          cmake -S vorbis -B vorbis-build $COMMON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+          cmake --build vorbis-build -j"$(nproc)"
+          cmake --install vorbis-build
+
+          git clone --depth 1 --branch "$ALLEGRO_TAG" https://github.com/liballeg/allegro5.git
+          cmake -S allegro5 -B al-build $COMMON \
+            -DWANT_EXAMPLES=OFF -DWANT_DEMO=OFF -DWANT_TESTS=OFF -DWANT_DOCS=OFF
+          cmake --build al-build -j"$(nproc)"
+          cmake --install al-build
+
+      - name: Compilar Pikifen (libnative-lib.so)
+        run: |
+          set -euxo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          PREFIX="$GITHUB_WORKSPACE/deps"
+          mkdir -p native
+          cat > native/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(pikifen_native CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          file(GLOB_RECURSE SRCS CONFIGURE_DEPENDS "${PIK_SRC}/*.cpp")
+          add_library(native-lib SHARED ${SRCS})
+          target_compile_definitions(native-lib PRIVATE ALLEGRO_UNSTABLE)
+          target_compile_options(native-lib PRIVATE -w)
+          target_include_directories(native-lib PRIVATE ${ALLEGRO_ROOT}/include)
+          set(ALLEGRO_LIBS "")
+          foreach(L allegro allegro_acodec allegro_audio allegro_color allegro_dialog allegro_font allegro_image allegro_primitives allegro_ttf)
+            find_library(LIB_${L} NAMES ${L} PATHS ${ALLEGRO_ROOT}/lib NO_DEFAULT_PATH)
+            if(LIB_${L})
+              list(APPEND ALLEGRO_LIBS ${LIB_${L}})
+            else()
+              message(WARNING "Biblioteca nao encontrada: ${L}")
+            endif()
+          endforeach()
+          target_link_libraries(native-lib ${ALLEGRO_LIBS} GLESv2 EGL android log m)
+          EOF
+          cmake -S native -B pik-build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DALLEGRO_ROOT="$PREFIX" -DPIK_SRC="$GITHUB_WORKSPACE/source/source"
+          cmake --build pik-build -j"$(nproc)"
+
+      - name: Montar projeto Android
+        run: |
+          set -euxo pipefail
+          A=android-app
+          mkdir -p $A/app/libs $A/app/src/main/java/com/pikifen/android $A/app/src/main/jniLibs/$ABI
+          cp "$RUNNER_TEMP/al-build/lib/allegro-release.aar" $A/app/libs/
+          cp pik-build/libnative-lib.so $A/app/src/main/jniLibs/$ABI/
+
+          cat > $A/settings.gradle <<'EOF'
+          pluginManagement {
+            repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+            repositories { google(); mavenCentral(); flatDir { dirs 'app/libs' } }
+          }
+          rootProject.name = "pikifen"
+          include ':app'
+          EOF
+
+          cat > $A/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          echo "org.gradle.jvmargs=-Xmx2g" > $A/gradle.properties
+
+          cat > $A/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.pikifen.android'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.pikifen.android'
+              minSdk 24
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            packaging { jniLibs { useLegacyPackaging = true } }
+            aaptOptions { noCompress '' }
+          }
+          dependencies {
+            implementation(name: 'allegro-release', ext: 'aar')
+          }
+          EOF
+
+          cat > $A/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
+            <application android:label="Pikifen" android:extractNativeLibs="true">
+              <activity android:name=".MainActivity"
+                android:exported="true"
+                android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                android:configChanges="orientation|keyboardHidden|screenLayout|uiMode|screenSize">
+                <meta-data android:name="org.liballeg.app_name" android:value="native-lib"/>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $A/app/src/main/java/com/pikifen/android/MainActivity.java <<'EOF'
+          package com.pikifen.android;
+          import org.liballeg.android.AllegroActivity;
+          public class MainActivity extends AllegroActivity {
+            static {
+              String[] libs = {"allegro", "allegro_primitives", "allegro_image",
+                "allegro_font", "allegro_ttf", "allegro_audio", "allegro_acodec",
+                "allegro_color", "allegro_dialog"};
+              for (String l : libs) {
+                try { System.loadLibrary(l); } catch (UnsatisfiedLinkError e) { }
+              }
+            }
+            public MainActivity() { super("libnative-lib.so"); }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Gerar APK
+        run: gradle -p android-app assembleDebug --no-daemon
+
+      - name: Salvar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pikifen-apk
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
