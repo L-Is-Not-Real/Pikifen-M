@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.system.Os;
 import android.util.Log;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -19,15 +20,13 @@ import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayDeque;
+import java.util.HashSet;
 import org.liballeg.android.AllegroActivity;
 
 public class MainActivity extends AllegroActivity {
   private static final String TAG = "pikifen";
 
-  // Falhas ao carregar libs (antes eram engolidas em silencio).
   private static final StringBuilder libErrors = new StringBuilder();
-
-  // Erro (se houver) na copia de game_data.
   private String prepError = "";
 
   static {
@@ -50,8 +49,6 @@ public class MainActivity extends AllegroActivity {
   @Override
   public void onCreate(Bundle b) {
     try { Os.setenv("ALLEGRO_TRACE_LEVEL", "warn", true); } catch (Exception e) { }
-    // Primeiro copia os dados, depois monta o relatorio (assim ele mostra o
-    // estado real de game_data).
     try {
       prepareData();
     } catch (Throwable e) {
@@ -82,6 +79,43 @@ public class MainActivity extends AllegroActivity {
     } catch (Exception e) { return ""; }
   }
 
+  // Relatorio oficial do Android para um crash nativo (formato binario):
+  // aqui so tiramos os textos legiveis, como nomes de funcao.
+  private String traceStrings(android.app.ApplicationExitInfo e) {
+    try {
+      InputStream in = e.getTraceInputStream();
+      if (in == null) return "  [sem relatorio de trace]\n";
+      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+      byte[] buf = new byte[8192];
+      int n;
+      while ((n = in.read(buf)) > 0 && bo.size() < 400000) bo.write(buf, 0, n);
+      in.close();
+      byte[] d = bo.toByteArray();
+      StringBuilder out = new StringBuilder("  [trace: " + d.length + " bytes]\n");
+      StringBuilder cur = new StringBuilder();
+      HashSet<String> seen = new HashSet<>();
+      int shown = 0;
+      for (int i = 0; i <= d.length && shown < 140; i++) {
+        int c = i < d.length ? (d[i] & 0xff) : 0;
+        if (c >= 32 && c < 127) {
+          cur.append((char) c);
+        } else {
+          if (cur.length() >= 6) {
+            String s = cur.length() > 150 ? cur.substring(0, 150) : cur.toString();
+            if (seen.add(s)) {
+              out.append("  ").append(s).append('\n');
+              shown++;
+            }
+          }
+          cur.setLength(0);
+        }
+      }
+      return out.toString();
+    } catch (Throwable t) {
+      return "  [erro ao ler trace: " + t + "]\n";
+    }
+  }
+
   private String exitInfo() {
     try {
       if (android.os.Build.VERSION.SDK_INT < 30) return "";
@@ -90,18 +124,22 @@ public class MainActivity extends AllegroActivity {
       java.util.List<android.app.ApplicationExitInfo> l =
         am.getHistoricalProcessExitReasons(getPackageName(), 0, 4);
       StringBuilder sb = new StringBuilder("=== motivos das ultimas saidas do app ===\n");
+      boolean traced = false;
       for (android.app.ApplicationExitInfo e : l) {
         sb.append("motivo=").append(e.getReason())
           .append(" status=").append(e.getStatus())
           .append(" ram_kb=").append(e.getRss())
           .append(" hora=").append(e.getTimestamp())
           .append(" desc=").append(e.getDescription()).append("\n");
+        if (!traced && e.getReason() == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) {
+          sb.append(traceStrings(e));
+          traced = true;
+        }
       }
       return sb.toString();
     } catch (Throwable t) { return ""; }
   }
 
-  // Relatorio do que existe em game_data apos a copia.
   private String dataInfo() {
     File gd = new File(getFilesDir(), "game_data");
     StringBuilder sb = new StringBuilder("=== game_data ===\n");
@@ -135,6 +173,11 @@ public class MainActivity extends AllegroActivity {
     try {
       StringBuilder sb = new StringBuilder();
       sb.append(exitInfo());
+      File base = getFilesDir();
+      String[] names = {"pikifen_crash.txt", "pikifen_stdout.txt"};
+      for (String n : names) sb.append(readTail(new File(base, n), 4000));
+      sb.append(readTail(new File(base, "error_log.txt"), 3000));
+      sb.append(readTail(new File(new File(base, "user_data"), "error_log.txt"), 3000));
       if (libErrors.length() > 0) {
         sb.append("=== erros ao carregar libs ===\n").append(libErrors);
       }
@@ -142,11 +185,6 @@ public class MainActivity extends AllegroActivity {
         sb.append("=== erro ao copiar game_data ===\n").append(prepError).append("\n");
       }
       sb.append(dataInfo());
-      File base = getFilesDir();
-      String[] names = {"pikifen_crash.txt", "pikifen_stdout.txt"};
-      for (String n : names) sb.append(readTail(new File(base, n), 4000));
-      sb.append(readTail(new File(base, "error_log.txt"), 3000));
-      sb.append(readTail(new File(new File(base, "user_data"), "error_log.txt"), 3000));
       sb.append("=== logcat (allegro, pikifen, libc, DEBUG, erros) ===\n");
       Process p = Runtime.getRuntime().exec(new String[]{
         "logcat", "-d", "-t", "3000", "-s",
@@ -158,7 +196,7 @@ public class MainActivity extends AllegroActivity {
       while ((line = r.readLine()) != null) {
         if (line.contains("libMEOW") || line.contains("QT ")) continue;
         last.add(line);
-        if (last.size() > 120) last.removeFirst();
+        if (last.size() > 60) last.removeFirst();
       }
       for (String s : last) sb.append(s).append('\n');
       ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
