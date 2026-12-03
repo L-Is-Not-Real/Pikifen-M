@@ -1,83 +1,83 @@
 #include <unistd.h>
+#include <fcntl.h>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <signal.h>
-#include <unwind.h>
 #include <dlfcn.h>
-#include <cxxabi.h>
-#include <android/log.h>
+#include <ucontext.h>
 
-struct BtState { void** cur; void** end; };
+static struct sigaction old_actions[65];
+static int crash_fd = -1;
 
-static _Unwind_Reason_Code bt_cb(struct _Unwind_Context* ctx, void* arg) {
-  BtState* st = (BtState*) arg;
-  uintptr_t pc = _Unwind_GetIP(ctx);
-  if(pc) {
-    if(st->cur == st->end) return _URC_END_OF_STACK;
-    *st->cur++ = (void*) pc;
-  }
-  return _URC_NO_REASON;
+static void wr(const char* s) {
+  if(crash_fd >= 0) write(crash_fd, s, strlen(s));
 }
 
-static void crash_handler(int sig, siginfo_t* info, void*) {
-  void* frames[48];
-  BtState st = { frames, frames + 48 };
-  _Unwind_Backtrace(bt_cb, &st);
-  int n = (int) (st.cur - frames);
-  FILE* f = fopen("pikifen_crash.txt", "w");
-  char line[600];
-  snprintf(line, sizeof(line), "Signal %d, fault address %p", sig, info ? info->si_addr : nullptr);
-  __android_log_print(ANDROID_LOG_FATAL, "PikifenCrash", "%s", line);
-  if(f) fprintf(f, "%s\n", line);
-  for(int i = 0; i < n; i++) {
-    Dl_info d;
-    const char* lib = "?";
-    const char* name = "?";
-    char* dem = nullptr;
-    long off = 0;
-    if(dladdr(frames[i], &d)) {
-      if(d.dli_fname) {
-        const char* sl = strrchr(d.dli_fname, '/');
-        lib = sl ? sl + 1 : d.dli_fname;
-      }
-      if(d.dli_sname) {
-        int status = 0;
-        dem = abi::__cxa_demangle(d.dli_sname, nullptr, nullptr, &status);
-        name = dem ? dem : d.dli_sname;
-        off = (long) ((char*) frames[i] - (char*) d.dli_saddr);
-      } else {
-        off = (long) ((char*) frames[i] - (char*) d.dli_fbase);
-      }
+static void wr_hex(const char* label, unsigned long v) {
+  char buf[96];
+  int n = 0;
+  for(const char* p = label; *p && n < 60; p++) buf[n++] = *p;
+  buf[n++] = '0';
+  buf[n++] = 'x';
+  bool started = false;
+  for(int sh = (int) sizeof(v) * 8 - 4; sh >= 0; sh -= 4) {
+    int d = (int) ((v >> sh) & 0xf);
+    if(d || started || sh == 0) {
+      started = true;
+      buf[n++] = "0123456789abcdef"[d];
     }
-    snprintf(line, sizeof(line), "#%d %s %s +%ld", i, lib, name, off);
-    __android_log_print(ANDROID_LOG_FATAL, "PikifenCrash", "%s", line);
-    if(f) fprintf(f, "%s\n", line);
   }
-  if(f) fclose(f);
-  signal(sig, SIG_DFL);
-  raise(sig);
+  buf[n++] = '\n';
+  if(crash_fd >= 0) write(crash_fd, buf, n);
+}
+
+static void wr_addr(const char* label, unsigned long addr) {
+  wr_hex(label, addr);
+  Dl_info d;
+  if(addr && dladdr((void*) addr, &d)) {
+    const char* lib = d.dli_fname ? d.dli_fname : "?";
+    const char* sl = strrchr(lib, '/');
+    wr("   lib=");
+    wr(sl ? sl + 1 : lib);
+    wr("\n   sym=");
+    wr(d.dli_sname ? d.dli_sname : "?");
+    wr("\n");
+    wr_hex("   offset_in_lib=", addr - (unsigned long) d.dli_fbase);
+    if(d.dli_saddr) {
+      wr_hex("   offset_in_sym=", addr - (unsigned long) d.dli_saddr);
+    }
+  }
+}
+
+static void crash_handler(int sig, siginfo_t* info, void* ctx) {
+  alarm(3);
+  wr("=== crash nativo ===\n");
+  wr_hex("signal=", (unsigned long) sig);
+  wr_hex("fault_address=", info ? (unsigned long) info->si_addr : 0);
+#if defined(__aarch64__)
+  ucontext_t* uc = (ucontext_t*) ctx;
+  wr_addr("pc=", (unsigned long) uc->uc_mcontext.pc);
+  wr_addr("lr=", (unsigned long) uc->uc_mcontext.regs[30]);
+  wr_hex("sp=", (unsigned long) uc->uc_mcontext.sp);
+#endif
+  alarm(0);
+  sigaction(sig, &old_actions[sig], nullptr);
 }
 
 __attribute__((constructor)) static void pikifen_android_init() {
   chdir("/data/data/com.pikifen.android/files");
+  crash_fd = open("pikifen_crash.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   freopen("pikifen_stdout.txt", "w", stdout);
   dup2(fileno(stdout), fileno(stderr));
   setvbuf(stdout, nullptr, _IOLBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);
 
-  static char altstack[65536];
-  stack_t ss;
-  ss.ss_sp = altstack;
-  ss.ss_size = sizeof(altstack);
-  ss.ss_flags = 0;
-  sigaltstack(&ss, nullptr);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = crash_handler;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
   int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
-  for(int s : sigs) sigaction(s, &sa, nullptr);
+  for(int s : sigs) sigaction(s, &sa, &old_actions[s]);
 }
